@@ -27,6 +27,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useThemeStore } from '@/stores/theme'
 import { normalizeByteUnitBase } from '@/utils/traffic-units'
 import { sanitizeScopeOptionValues } from '@/utils/scope-options'
+import { expandEDCEntityIDs, groupEDCEntityOptions } from './traffic-edc-options'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { LineChart } from 'echarts/charts'
@@ -131,6 +132,8 @@ function getEDCSearchLabel(entity: EDCEntityOption): string {
   const primary = getEDCPrimaryLabel(entity)
   const names = [normalizeEDCText(entity?.display_name), normalizeEDCText(entity?.edc_name)]
     .filter((name, index, values) => name && name !== primary && values.indexOf(name) === index)
+  const sn = normalizeEDCText(entity?.sn)
+  if (sn) names.push(`SN：${sn}`)
   return names.length > 0 ? `${primary}（${names.join(' / ')}）` : primary
 }
 
@@ -146,6 +149,8 @@ function formatEDCOptionMeta(entity: EDCEntityOption): string {
   const displayName = normalizeEDCText(entity?.display_name)
   const names = originalName ? [`原名：${originalName}`] : []
   if (displayName && displayName !== originalName) names.push(`显示名：${displayName}`)
+  const sn = normalizeEDCText(entity?.sn)
+  if (sn) names.push(`SN：${sn}`)
 
   const dimensions = [
     normalizeEDCText(entity?.cp),
@@ -398,10 +403,7 @@ const queryForm = reactive<TrafficQueryState>({
 })
 
 const selectedEDCEntityIDs = computed(() => {
-  if (!Array.isArray(queryForm.edc_entity_ids)) return []
-  return queryForm.edc_entity_ids
-    .map((id) => Number(id))
-    .filter((id) => Number.isFinite(id) && id > 0)
+  return expandEDCEntityIDs(queryForm.edc_entity_ids, schools.value as EDCEntityOption[])
 })
 
 const customDateRange = computed<[string, string] | null>({
@@ -516,12 +518,23 @@ const dataSourceDescription = computed(() => queryForm.data_source === 'edc'
   ? '按类型、CP、源区域、目区域、EDC名称和时间范围查询流速趋势与明细。'
   : '按地区、CP、学校和时间范围查询流速趋势与明细。')
 const selectedEDCEntities = computed<EDCEntityOption[]>(() => {
-  const byID = new Map<number, EDCEntityOption>()
-  ;(schools.value as EDCEntityOption[]).forEach((entity) => {
-    const id = Number(entity?.id)
-    if (Number.isFinite(id) && id > 0) byID.set(id, entity)
-  })
-  return selectedEDCEntityIDs.value.map((id) => byID.get(id) || { id, edc_name: `EDC#${id}` })
+  const selectedIDs = new Set(selectedEDCEntityIDs.value)
+  return (schools.value as EDCEntityOption[]).filter((entity) =>
+    Array.isArray(entity?.entity_ids)
+      && entity.entity_ids.some((id: unknown) => selectedIDs.has(Number(id))),
+  )
+})
+const selectedEDCOptionKeys = computed<string[]>({
+  get: () => selectedEDCEntities.value.map((entity) => String(entity.edc_option_key)),
+  set: (keys) => {
+    const selectedKeys = new Set(keys.map(String))
+    queryForm.edc_entity_ids = (schools.value as EDCEntityOption[])
+      .filter((entity) => selectedKeys.has(String(entity.edc_option_key)))
+      .flatMap((entity) => Array.isArray(entity.entity_ids) ? entity.entity_ids : [])
+      .map((id: unknown) => Number(id))
+      .filter((id) => Number.isFinite(id) && id > 0)
+    queryForm.school_name = ''
+  },
 })
 const selectedEDCAlias = computed(() => selectedEDCEntities.value.map((entity) => normalizeEDCText(entity?.alias)).filter(Boolean).join('、'))
 const selectedEDCEntityNames = computed(() => selectedEDCEntities.value.map(getEDCPrimaryLabel))
@@ -1199,19 +1212,14 @@ async function loadSchools(region = '', cp: string | string[] = '', entityType =
     }
 
     if (queryForm.data_source === 'edc') {
-      schools.value = schoolsList
+      schools.value = groupEDCEntityOptions(schoolsList
         .filter((school: any) => Number(school?.id) > 0)
-        .map((school: any) => {
-          const entity = {
-            ...school,
-            id: Number(school.id),
-          }
-          return {
-            ...entity,
-            school_name: getEDCPrimaryLabel(entity),
-            edc_search_label: getEDCSearchLabel(entity),
-          }
-        })
+        .map((school: any) => ({ ...school, id: Number(school.id) })))
+        .map((entity) => ({
+          ...entity,
+          school_name: getEDCPrimaryLabel(entity),
+          edc_search_label: getEDCSearchLabel(entity),
+        }))
         .filter((school: any) => school.school_name)
     } else {
       // NFA 下拉按学校名称去重（不区分 CP），保持原有单选行为。
@@ -1802,10 +1810,10 @@ usePageRefresh(() => {
         <ElFormItem :label="entityLabel">
           <SearchSelect
             v-if="queryForm.data_source === 'edc'"
-            v-model="queryForm.edc_entity_ids"
+            v-model="selectedEDCOptionKeys"
             :options="schools"
             label-key="edc_search_label"
-            value-key="id"
+            value-key="edc_option_key"
             :placeholder="`选择${entityLabel}`"
             clearable
             multiple
